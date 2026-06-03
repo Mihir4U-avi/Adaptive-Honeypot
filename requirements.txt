@@ -1,0 +1,13 @@
+# Project Requirements
+# Install via: pip install -r requirements.txt
+
+# Machine Learning & AI Backend
+scikit-learn
+numpy
+
+# PDF Generation & Reporting
+reportlab
+fpdf2
+
+
+# (Libraries like os, sys, threading, urllib, string, json, time, math, pickle, and sqlite3 are natively built into Python 3 and require no installation!)
