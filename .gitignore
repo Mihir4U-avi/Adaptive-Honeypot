@@ -1,0 +1,8 @@
+.env
+*.pdf
+__pycache__/
+*.pyc
+.venv/
+database/honeypot.db
+database/honeypot_phase2_full.log
+ai/test_data/

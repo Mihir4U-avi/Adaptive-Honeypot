@@ -361,6 +361,15 @@ class AIDetectionEngine:
     def analyze(self, ip, port, payload=None, protocol='TCP', flags=0):
         """
         Main pipeline evaluating multi-vector network activities and payloads.
+
+        Pipeline order:
+          1. Update IP state trackers
+          2. Run rule engine (payload rules + network rules) → produces behaviors set
+          3. Run ML model on the same behavior-derived features it was trained on
+             (dest_port, behavior_count, has_brute, has_scan, has_exploit)
+          4. ML acts as second-opinion validator — can upgrade threat level for
+             patterns the rules missed, labelled as ML_ANOMALY
+
         Returns: (behaviors_list, threat_level, profile_name)
         """
         self.total_connections_handled += 1
@@ -381,72 +390,66 @@ class AIDetectionEngine:
         self._cleanup_old_data(ip, current_time, window=120)
 
         # ---------------------------------------------------
-        # 1. Feature Extraction (Raw Mathematical Pre-Processing)
+        # 1. Deep Heuristic Rule Engine (runs unconditionally)
         # ---------------------------------------------------
-        entropy = 0.0
-        if payload and len(payload) > 0:
-            counts = collections.Counter(payload)
-            entropy = -sum((count/len(payload)) * math.log2(count/len(payload)) for count in counts.values())
+        behaviors = set()
+        self._evaluate_payload_rules(ip, protocol, payload, behaviors)
+        self._evaluate_network_rules(ip, protocol, behaviors)
 
-        bot_ua = 1 if payload and self.regex_benign_bots.search(payload) else 0
+        behaviors_list = list(behaviors)
+        rule_threat = "LOW"
+
+        critical = {"LOG4J_RCE", "SQL_INJECTION", "XSS_ATTACK", "PATH_TRAVERSAL", "COMMAND_INJECTION"}
+        high     = {"PORT_SCAN", "FLOOD_ATTACK", "BRUTE_FORCE", "ATTACK_TOOL_FINGERPRINT"}
+
+        if behaviors.intersection(critical):
+            rule_threat = "CRITICAL"
+        elif behaviors.intersection(high):
+            rule_threat = "HIGH"
+        elif behaviors_list:
+            rule_threat = "MEDIUM"
 
         # ---------------------------------------------------
-        # 2. Machine Learning Engine (The Primary Gatekeeper)
+        # 2. ML Model — Second-Opinion Validator
+        #    Uses the SAME 5 features it was trained on in ml.py:
+        #      [dest_port, behavior_count, has_brute, has_scan, has_exploit]
+        #    This ensures training and inference are identical.
         # ---------------------------------------------------
-        ml_threat = "LOW"
-        if self.ml_model:
+        if self.ml_model is not None:
             try:
-                syn_r = self.ip_syn_count[ip] / max(1, self.ip_connections[ip])
-                p_len = len(payload) if payload else 0
-                unique_ports = len(set(p for p, t in self.ip_port_sequence[ip][-15:]))
-                recent_auth = sum(1 for p, t in self.ip_port_sequence[ip][-10:] if p in {21, 22, 23, 80, 443, 445, 3389, 5900, 3306, 1433, 5432, 27017, 6379, 11211})
-                
-                features = np.array([[self.ip_connections[ip], unique_ports, syn_r, p_len, entropy, recent_auth, bot_ua]])
-                ml_threat = self.ml_model.predict(features)[0]
+                EXPLOIT_TAGS = {
+                    "LOG4J_RCE", "COMMAND_INJECTION", "SQL_INJECTION",
+                    "XSS_ATTACK", "PATH_TRAVERSAL", "PAYLOAD_ANOMALY"
+                }
+                behavior_count = len(behaviors_list)
+                has_brute   = 1 if any("BRUTE" in b for b in behaviors_list) else 0
+                has_scan    = 1 if any("SCAN"  in b for b in behaviors_list) else 0
+                has_exploit = 1 if any(b in EXPLOIT_TAGS for b in behaviors_list) else 0
+
+                features = np.array([[port, behavior_count, has_brute, has_scan, has_exploit]])
+                LABEL_NAMES = {0: "LOW", 1: "MEDIUM", 2: "HIGH", 3: "CRITICAL"}
+                ml_pred = self.ml_model.predict(features)[0]
+                ml_threat = LABEL_NAMES.get(ml_pred, "LOW") if isinstance(ml_pred, int) else ml_pred
+
+                # Upgrade threat level if ML detects something the rules missed
+                THREAT_RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
+                if THREAT_RANK.get(ml_threat, 0) > THREAT_RANK.get(rule_threat, 0):
+                    rule_threat = ml_threat
+                    behaviors_list.append("ML_ANOMALY")
             except Exception:
                 pass
 
         # ---------------------------------------------------
-        # 3. Deep Heuristic Verification (Hybrid Safe-Mode)
-        # ---------------------------------------------------
-        behaviors = set()
-        
-        # ALWAYS evaluate payload rules to catch slow/stealthy exploits that trick the ML
-        self._evaluate_payload_rules(ip, protocol, payload, behaviors)
-
-        # Only evaluate network volumetric rules if ML suspects an anomaly, or if no ML loaded
-        if ml_threat in ["MEDIUM", "HIGH", "CRITICAL"] or self.ml_model is None:
-            self._evaluate_network_rules(ip, protocol, behaviors)
-
-        behaviors_list = list(behaviors)
-        rule_threat = "LOW"
-        
-        critical = {"LOG4J_RCE", "SQL_INJECTION", "XSS_ATTACK", "PATH_TRAVERSAL", "COMMAND_INJECTION"}
-        high = {"PORT_SCAN", "FLOOD_ATTACK", "BRUTE_FORCE", "ATTACK_TOOL_FINGERPRINT"}
-        
-        if behaviors.intersection(critical): 
-            rule_threat = "CRITICAL"
-        elif behaviors.intersection(high): 
-            rule_threat = "HIGH"
-        elif behaviors_list:
-            rule_threat = "MEDIUM"
-            
-        # Trust ML: If ML flagged it but Regex missed it, mark as an unknown ML Anomaly
-        if rule_threat == "LOW" and ml_threat in ["MEDIUM", "HIGH", "CRITICAL"]:
-            rule_threat = ml_threat
-            behaviors_list.append("ML_ANOMALY")
-
-        # ---------------------------------------------------
-        # 4. Final Threat Action Allocation
+        # 3. Final Threat Action Allocation
         # ---------------------------------------------------
         if behaviors_list or rule_threat != "LOW":
             self.flagged_ips.add(ip)
             self.seen_threats.update(behaviors_list)
 
         profile_name = "LOW"
-        if rule_threat in ("HIGH", "CRITICAL"): 
+        if rule_threat in ("HIGH", "CRITICAL"):
             profile_name = "HIGH"
-        elif rule_threat == "MEDIUM": 
+        elif rule_threat == "MEDIUM":
             profile_name = "MEDIUM"
-            
+
         return behaviors_list if behaviors_list else ["NONE"], rule_threat, profile_name

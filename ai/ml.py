@@ -92,27 +92,29 @@ def train():
     print(f"    Loaded {len(X)} attack records.")
 
     # Step 3: Split into training set and test set
-    # We use only 25% of the data for training to keep accuracy realistic.
-    # Using too much data with simple/repetitive patterns causes 100% accuracy.
-    print("[3] Splitting data: 25% train / 75% test...")
+    # Standard 80/20 split: 80% for training, 20% held out for unbiased evaluation.
+    print("[3] Splitting data: 80% train / 20% test (standard split)...")
     X_train, X_test, y_train, y_test = train_test_split(
         X, y,
-        train_size=0.25,   # only train on a quarter of the data
-        random_state=42
+        test_size=0.20,    # hold out 20% for evaluation
+        random_state=42,
+        stratify=y         # preserve class distribution in both splits
     )
 
     # Step 4: Train the Random Forest classifier
-    # Constrained settings are used to keep accuracy in a realistic range (~80-85%).
-    # max_depth=5       : each tree can only make 5 decisions (not too deep)
-    # n_estimators=15   : only 15 trees vote (fewer trees = less perfect ensemble)
-    # max_features=2    : each tree only sees 2 random features (adds variety)
-    # min_samples_leaf=30: a decision is only made if 30+ examples support it
+    # Standard production-grade settings:
+    # n_estimators=100  : 100 trees gives a stable, well-averaged ensemble
+    # max_depth=None     : trees grow until leaves are pure (no artificial cap)
+    # max_features='sqrt': each tree sees sqrt(n_features) — standard RF default
+    # min_samples_leaf=1 : standard leaf size
+    # class_weight='balanced': handles any class imbalance in the dataset
     print("[4] Training Random Forest classifier...")
     model = RandomForestClassifier(
-        n_estimators=15,
-        max_depth=5,
-        max_features=2,
-        min_samples_leaf=30,
+        n_estimators=100,
+        max_depth=None,
+        max_features='sqrt',
+        min_samples_leaf=1,
+        class_weight='balanced',
         random_state=42
     )
     model.fit(X_train, y_train)
