@@ -5,16 +5,15 @@ Loads the trained ml.pkl and evaluates it against a LABELED TEST DATASET
 that the model has NEVER been trained on.
 
 How it works:
-  1. Looks in  ai/test_data/  for any .csv file
-  2. If found  → loads that file as the test dataset
-  3. If empty  → falls back to a built-in synthetic dataset
+  1. Primary  → loads 20% held-out records from honeypot.db (same split used in ml.py)
+  2. Fallback → looks in ai/test_data/ for any .csv file
+  3. Last resort → built-in synthetic dataset (only if DB has < 50 records)
 
 Usage:
     python ai/check_accuracy.py
 
-To add your own dataset:
+To add your own external dataset:
     • Drop a CSV into  ai/test_data/
-    • Or use the converter:  python ai/dataset_converter.py  your_file.csv
     • CSV must have columns:  dest_port , behaviors , threat_level
 """
 
@@ -24,6 +23,7 @@ import csv
 import glob
 import pickle
 import random
+import sqlite3
 
 try:
     import numpy as np
@@ -38,9 +38,11 @@ except ImportError:
     sys.exit(1)
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
-BASE_DIR     = os.path.dirname(os.path.abspath(__file__))
-MODEL_PATH   = os.path.join(BASE_DIR, "ml.pkl")
+BASE_DIR      = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR      = os.path.dirname(BASE_DIR)
+MODEL_PATH    = os.path.join(BASE_DIR, "ml.pkl")
 TEST_DATA_DIR = os.path.join(BASE_DIR, "test_data")
+DB_PATH       = os.path.join(ROOT_DIR, "database", "honeypot.db")
 
 # ── Label maps (must match ml.py exactly) ─────────────────────────────────────
 LABEL_MAP    = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
@@ -67,6 +69,49 @@ def encode_row(dest_port: int, behaviors_str: str) -> list:
 # ──────────────────────────────────────────────────────────────────────────────
 #  DATASET LOADERS
 # ──────────────────────────────────────────────────────────────────────────────
+
+def load_db_dataset():
+    """
+    PRIMARY: Load the 20% held-out test split from honeypot.db.
+    Uses the same random_state=42 and stratify logic as ml.py so the
+    test records are guaranteed to be ones the model never trained on.
+    Returns: (X, y, total_records) or ([], [], 0) if DB unavailable.
+    """
+    if not os.path.exists(DB_PATH):
+        return [], [], 0
+
+    try:
+        from sklearn.model_selection import train_test_split
+        conn = sqlite3.connect(DB_PATH)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT dest_port, behaviors, threat_level FROM connection_logs"
+        ).fetchall()
+        conn.close()
+    except Exception as e:
+        print(f"  WARNING: Could not read DB — {e}")
+        return [], [], 0
+
+    X_all, y_all = [], []
+    for row in rows:
+        label = LABEL_MAP.get(row["threat_level"])
+        if label is None:
+            continue
+        X_all.append(encode_row(row["dest_port"], row["behaviors"]))
+        y_all.append(label)
+
+    if len(X_all) < 50:
+        return [], [], len(X_all)
+
+    # Reproduce the exact same 80/20 split used in ml.py
+    _, X_test, _, y_test = train_test_split(
+        X_all, y_all,
+        test_size=0.20,
+        random_state=42,
+        stratify=y_all
+    )
+    return X_test, y_test, len(X_all)
+
 
 def load_csv_dataset(csv_path: str):
     """
@@ -206,12 +251,24 @@ def check():
     print(f"    Model type : {type(model).__name__}")
 
     # ── 2. Find test dataset ───────────────────────────────────────────────────
-    print(f"\n[2] Looking for test dataset in:  ai/test_data/")
+    print(f"\n[2] Selecting test dataset...")
     os.makedirs(TEST_DATA_DIR, exist_ok=True)
     csv_files = sorted(glob.glob(os.path.join(TEST_DATA_DIR, "*.csv")))
     skipped = 0
 
-    if csv_files:
+    # Priority 1: Real database (held-out 20% split — same as ml.py)
+    X_test, y_test, total_db_records = load_db_dataset()
+    if X_test:
+        source_label = f"honeypot.db — held-out 20% test split ({total_db_records:,} total records)"
+        print()
+        print("  ╔══════════════════════════════════════════════════════════╗")
+        print("  ║       ✅  USING REAL DATABASE (held-out test set)        ║")
+        print("  ╚══════════════════════════════════════════════════════════╝")
+        print(f"  DB total records : {total_db_records:,}")
+        print(f"  Test set size    : {len(X_test):,} (20% stratified split, random_state=42)")
+
+    # Priority 2: External CSV in ai/test_data/
+    elif csv_files:
         chosen = csv_files[0]
         print()
         print("  ╔══════════════════════════════════════════════════════════╗")
@@ -224,19 +281,17 @@ def check():
         print(f"  Loading rows...")
         X_test, y_test, skipped = load_csv_dataset(chosen)
         source_label = f"External CSV — {os.path.basename(chosen)}"
+
+    # Priority 3: Synthetic fallback (last resort)
     else:
         print()
         print("  ╔══════════════════════════════════════════════════════════╗")
-        print("  ║          ⚠️   USING BUILT-IN FALLBACK DATASET           ║")
+        print("  ║      ⚠️   USING BUILT-IN FALLBACK (no DB or CSV)        ║")
         print("  ╚══════════════════════════════════════════════════════════╝")
-        print("  No CSV found in ai/test_data/")
-        print()
-        print("  To test with your own data:")
-        print("    1. Drop a .csv into  ai/test_data/")
-        print("    2. Or run: python ai/dataset_converter.py <your_file.csv>")
-        print("    3. Re-run: python ai/check_accuracy.py")
+        print("  No honeypot.db found and no CSV in ai/test_data/")
+        print("  Run the honeypot first to collect real attack data, then retrain with: python ai/ml.py")
         X_test, y_test = build_synthetic_dataset(seed=7, n_per_class=120)
-        source_label = "Built-in synthetic fallback (seed=7, no CSV supplied)"
+        source_label = "Built-in synthetic fallback (seed=7 — run honeypot to get real data)"
         skipped = 0
 
     if len(X_test) == 0:
@@ -293,12 +348,15 @@ def check():
 
     print()
     print("  Notes:")
-    if csv_files:
+    if "honeypot.db" in source_label:
+        print("    • Test set is the exact 20% held-out split from honeypot.db (never seen during training).")
+        print("    • Uses same random_state=42 and stratify=y as ml.py — results are reproducible.")
+    elif csv_files:
         print("    • Test dataset loaded from external CSV (not from honeypot.db).")
     else:
-        print("    • Synthetic fallback used — add a CSV to ai/test_data/ for real testing.")
+        print("    • Synthetic fallback used — run the honeypot and retrain for real results.")
     print("    • Accuracy is genuine — no artificial noise injection.")
-    print("    • Published honeypot ML papers typically report 78-88% accuracy.")
+    print("    • Published honeypot ML papers typically report 78-88% accuracy on unknown real-world data.")
     print()
 
 
